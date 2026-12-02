@@ -14,6 +14,7 @@ from infrastructure.llm import ask_messages
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SCENARIO_DATE = "2026-10-13"
 DATASET = "demo"  # demo, training или own
 DATASET_TITLES = {
     "demo": "Demo: Клиентская поддержка интернет-магазина",
@@ -29,6 +30,12 @@ DEBUG = False
 def print_startup_header(tool_name, dataset):
     print(f"{tool_name} запущен.")
     print(DATASET_TITLES[dataset])
+
+
+def get_scenario_date_context():
+    if DATASET == "own":
+        return ""
+    return f"Дата учебного сценария: {SCENARIO_DATE}"
 
 
 RAG_PROMPT = """
@@ -212,12 +219,18 @@ def parse_search_decision(content, history, user_input):
 
 
 def decide_search(history, user_input):
+    scenario_date_context = get_scenario_date_context()
+    scenario_date_section = (
+        f"{scenario_date_context}\n\n" if scenario_date_context else ""
+    )
     messages = [
         {
             "role": "system",
             "content": (
                 "RAG_PROMPT:\n"
-                f"{RAG_PROMPT}\n\n{SEARCH_DECISION_INSTRUCTION}"
+                f"{RAG_PROMPT}\n\n"
+                f"{scenario_date_section}"
+                f"{SEARCH_DECISION_INSTRUCTION}"
             ),
         },
         *history,
@@ -395,7 +408,11 @@ def main():
                 search_frequencies,
             )
 
-        system_prompt_parts = [RAG_PROMPT, SOURCE_INSTRUCTION]
+        system_prompt_parts = [RAG_PROMPT]
+        scenario_date_context = get_scenario_date_context()
+        if scenario_date_context:
+            system_prompt_parts.append(scenario_date_context)
+        system_prompt_parts.append(SOURCE_INSTRUCTION)
         if search_performed:
             knowledge_context = build_knowledge_context(results)
             system_prompt_parts.append(
