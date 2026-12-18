@@ -37,6 +37,7 @@ SEARCH_TOOL_NAME = "search_knowledge_base"
 ESCALATION_TOOL_NAME = "escalate_case"
 DEBUG = False
 SIMULATE_TOOL_ERROR = False
+ENABLE_KNOWLEDGE_BASE = False
 ENABLE_LEAD_MATCHING = False
 ENABLE_TELEGRAM_ESCALATION = False
 
@@ -53,12 +54,14 @@ TOOL_PERMISSION_INSTRUCTION = """
 - search=true только при наличии в AGENT_PROMPT явной инструкции обращаться к базе знаний.
 - action=true только при наличии в AGENT_PROMPT явной инструкции выполнять внешнее действие с помощью соответствующего инструмента.
 - escalation=true только при наличии в AGENT_PROMPT явной инструкции передавать обращение специалисту с помощью инструмента.
-- action_knowledge="required", если AGENT_PROMPT требует или может требовать проверку документов перед действием. Верни "not_required" только если из AGENT_PROMPT однозначно следует, что действие разрешено проверять по обращению и бизнес-данным без базы знаний. При неоднозначности верни "required".
+- action_knowledge="required" только если AGENT_PROMPT безусловно требует проверку документов перед любым вызовом инструмента действия;
+- action_knowledge="conditional" если необходимость документов зависит от текущего обращения, условий или типа ситуации;
+- action_knowledge="not_required" если AGENT_PROMPT не требует проверку документов для действия. При неоднозначности между безусловным и условным требованием верни "required".
 
 Не учитывай текущее обращение, историю диалога и то, выполнены ли условия вызова инструмента: они определяют необходимость и момент вызова, но не доступность инструмента. Само наличие инструмента или описание его возможностей не являются разрешением. Если явной инструкции в AGENT_PROMPT нет, верни false для соответствующей категории.
 
 Верни только JSON-объект без markdown:
-{"search": true, "action": false, "escalation": false, "action_knowledge": "required"}
+{"search": true, "action": false, "escalation": false, "action_knowledge": "conditional"}
 """
 
 
@@ -85,6 +88,15 @@ TELEGRAM_ESCALATION_ENABLED_INSTRUCTION = """
 TELEGRAM_ESCALATION_DISABLED_INSTRUCTION = """
 СЛУЖЕБНАЯ ИНСТРУКЦИЯ ПО ЭСКАЛАЦИИ:
 Выявляй основания для обязательной эскалации, но не утверждай, что обращение передано. Если требуется участие специалиста, объясни это клиенту без описания внутренних технических ограничений.
+"""
+
+
+KNOWLEDGE_BASE_DISABLED_INSTRUCTION = """
+СЛУЖЕБНАЯ ИНСТРУКЦИЯ ПО БАЗЕ ЗНАНИЙ:
+База знаний отключена. Не утверждай, что проверил документы или нашел в них
+правила. Недоступность базы знаний сама по себе не запрещает действия, которые
+AGENT_PROMPT явно разрешает выполнять без документов. Если AGENT_PROMPT безусловно требует
+проверку документов для действия, не вызывай его без такой проверки.
 """
 
 
@@ -486,6 +498,13 @@ def search_knowledge_base(
     sources=None,
 ):
     query = str(query or "").strip()
+    if not ENABLE_KNOWLEDGE_BASE:
+        return {
+            "query": query,
+            "sources": _normalize_target_sources(sources),
+            "missing_sources": [],
+            "results": [],
+        }
     if documents is None:
         documents = load_knowledge_base(DATASET)
     if frequencies is None:
@@ -566,7 +585,7 @@ def build_tools(
                 },
             },
         })
-    if search_allowed and knowledge_available:
+    if ENABLE_KNOWLEDGE_BASE and search_allowed and knowledge_available:
         tools.append({
             "type": "function",
             "function": {
@@ -899,7 +918,9 @@ def build_system_prompt(
         f"{CLIENT_RESPONSE_INSTRUCTION}\n\n"
         f"{escalation_instruction}"
     )
-    if include_source_instruction:
+    if not ENABLE_KNOWLEDGE_BASE:
+        prompt = f"{prompt}\n\n{KNOWLEDGE_BASE_DISABLED_INSTRUCTION}"
+    if ENABLE_KNOWLEDGE_BASE and include_source_instruction:
         prompt = f"{prompt}\n\n{SOURCE_INSTRUCTION}"
     if include_action_instruction:
         prompt = f"{prompt}\n\n{ACTION_EXECUTION_INSTRUCTION}"
@@ -920,7 +941,7 @@ def parse_tool_permissions(content):
     if not isinstance(decision, dict):
         decision = {}
     action_knowledge = decision.get("action_knowledge")
-    if action_knowledge not in {"required", "not_required"}:
+    if action_knowledge not in {"required", "conditional", "not_required"}:
         action_knowledge = "required"
     return {
         "search": decision.get("search") is True,
@@ -957,7 +978,7 @@ def _debug_allowed_tools(permissions):
         return
     config = get_case_config()
     allowed_tools = []
-    if permissions["search"]:
+    if ENABLE_KNOWLEDGE_BASE and permissions["search"]:
         allowed_tools.append(SEARCH_TOOL_NAME)
     if permissions["action"]:
         allowed_tools.append(config["tool_name"])
@@ -1533,6 +1554,8 @@ def _handle_pending(user_input, pending, history, config):
 
 
 def _load_optional_knowledge_base():
+    if not ENABLE_KNOWLEDGE_BASE:
+        return [], {}
     try:
         documents = load_knowledge_base(DATASET)
     except (FileNotFoundError, RuntimeError):
@@ -1584,6 +1607,7 @@ def _append_tool_result(messages, message, tool_call, result, call_number):
 
 def run_agent_turn(history, user_input, documents, frequencies):
     permissions = decide_tool_permissions()
+    search_allowed = ENABLE_KNOWLEDGE_BASE and permissions["search"]
     _debug_allowed_tools(permissions)
     business_context = find_business_context(history, user_input)
     messages = [
@@ -1591,14 +1615,14 @@ def run_agent_turn(history, user_input, documents, frequencies):
             "role": "system",
             "content": build_system_prompt(
                 business_context,
-                include_source_instruction=permissions["search"],
+                include_source_instruction=search_allowed,
                 include_action_instruction=permissions["action"],
             ),
         },
         *history,
         {"role": "user", "content": user_input},
     ]
-    knowledge_available = bool(documents)
+    knowledge_available = ENABLE_KNOWLEDGE_BASE and bool(documents)
     response_started = False
     results = []
 
@@ -1608,7 +1632,7 @@ def run_agent_turn(history, user_input, documents, frequencies):
             tools=build_tools(
                 results,
                 knowledge_available,
-                search_allowed=permissions["search"],
+                search_allowed=search_allowed,
                 action_allowed=permissions["action"],
                 escalation_allowed=(
                     ENABLE_TELEGRAM_ESCALATION
@@ -1663,7 +1687,7 @@ def run_agent_turn(history, user_input, documents, frequencies):
         _debug_tool_call(tool_name, arguments)
 
         if tool_name == SEARCH_TOOL_NAME:
-            if not permissions["search"]:
+            if not search_allowed:
                 result = {
                     "status": "tool_not_allowed",
                     "tool": tool_name,
@@ -1871,10 +1895,12 @@ def main():
     history = []
     pending = None
     print_startup_header("Agent", DATASET)
-    if documents:
-        print(f"База знаний: {len(documents)} файлов.")
+    if not ENABLE_KNOWLEDGE_BASE:
+        print("База знаний: отключена.")
+    elif documents:
+        print(f"База знаний: включена, {len(documents)} файлов.")
     else:
-        print("База знаний: не подключена.")
+        print("База знаний: включена, документы не загружены.")
     print(
         "Вставьте сообщение или историю переписки "
         "и нажмите Enter для отправки. "
